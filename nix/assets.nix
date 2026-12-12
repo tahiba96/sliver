@@ -35,7 +35,7 @@ stdenv.mkDerivation {
 
   outputHashAlgo = "sha256";
   outputHashMode = "recursive";
-  outputHash = "sha256-sLkeBHyUgLnbnyYTxD4lIKtPz87U9LDSfVyLdDhnP5M=";
+  outputHash = "sha256-Fbf/O86m1TJIgRJ2UgpX9ZD5I4+yh35dPZrrvF03d/c=";
 
   buildPhase = ''
     export GOCACHE="$PWD/.gocache"
