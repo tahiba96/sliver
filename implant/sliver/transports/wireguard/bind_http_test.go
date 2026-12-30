@@ -5,6 +5,7 @@ package wireguard
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -483,7 +484,7 @@ func TestWGHTTPBindNormalizesSliverScheme(t *testing.T) {
 
 	closeChan := make(chan struct{})
 	defer close(closeChan)
-	go bind.posterLoop(closeChan)
+	go bind.posterLoop(closeChan, context.Background())
 	bind.Send([][]byte{[]byte("probe")}, &wgHTTPEndpoint{})
 
 	deadline := time.Now().Add(5 * time.Second)

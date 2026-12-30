@@ -15,10 +15,10 @@ import (
 	"github.com/bishopfox/sliver/server/core"
 	"github.com/bishopfox/sliver/server/db"
 	"github.com/bishopfox/sliver/server/db/models"
+	gosqlite "github.com/glebarez/sqlite"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -139,7 +139,7 @@ func TestCallExtensionRejectsUnsupportedSessionBeforeDispatch(t *testing.T) {
 }
 
 func TestCallExtensionRejectsUnsupportedBeaconBeforeTasking(t *testing.T) {
-	testDB, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "call-extension-capabilities.db")), &gorm.Config{})
+	testDB, err := gorm.Open(gosqlite.Open(filepath.Join(t.TempDir(), "call-extension-capabilities.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open test database: %v", err)
 	}

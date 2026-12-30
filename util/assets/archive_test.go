@@ -3,12 +3,19 @@ package assets
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
+	"errors"
+	"io/fs"
+	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type archiveTestEntry struct {
@@ -253,6 +260,235 @@ func writeTestTarGz(t *testing.T, archivePath string, entries []archiveTestEntry
 func assertPathDoesNotExist(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
-		t.Fatalf("path %q exists after rejected extraction (error: %v)", path, err)
+		t.Fatalf("path %q exists, want it absent (error: %v)", path, err)
 	}
+}
+
+type testFile struct {
+	body string
+	mode fs.FileMode
+}
+
+func writeTestTree(t *testing.T, dir string, files map[string]testFile) {
+	t.Helper()
+	for name, file := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(file.body), file.mode); err != nil {
+			t.Fatal(err)
+		}
+		// open takes the mode only after the umask cut it down.
+		if err := os.Chmod(path, file.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func setTreeTimes(t *testing.T, dir string, modTime time.Time) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return os.Chtimes(path, modTime, modTime)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func applyUmask(t *testing.T, dir string, umask fs.FileMode) {
+	t.Helper()
+	// Strip the umask from every mode, as unpacking the tree under it would have.
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		return os.Chmod(path, info.Mode().Perm()&^umask)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestZipDirWritesTheSameBytesForEquivalentTrees(t *testing.T) {
+	files := map[string]testFile{
+		"go/bin/go":           {body: "binary", mode: 0o755},
+		"go/bin/gofmt":        {body: "binary", mode: 0o755},
+		"go/src/fmt/print.go": {body: "package fmt", mode: 0o644},
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(t *testing.T, dir string)
+	}{
+		{
+			name: "different modification times",
+			mutate: func(t *testing.T, dir string) {
+				setTreeTimes(t, dir, time.Date(2001, time.February, 3, 4, 5, 6, 0, time.UTC))
+			},
+		},
+		{
+			name: "unpacked under umask 077",
+			mutate: func(t *testing.T, dir string) {
+				applyUmask(t, dir, 0o077)
+			},
+		},
+		{
+			name: "a symbolic link where the other tree has a copy",
+			mutate: func(t *testing.T, dir string) {
+				// The copy stands outside the packed tree, and a link's own mode is
+				// 0o777: only the copy's mode, 0o644, tells the trees apart.
+				writeTestTree(t, dir, map[string]testFile{"print.go": files["go/src/fmt/print.go"]})
+				link := filepath.Join(dir, "go", "src", "fmt", "print.go")
+				if err := os.Remove(link); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../../../print.go", link); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			first := filepath.Join(base, "first")
+			second := filepath.Join(base, "second")
+			writeTestTree(t, first, files)
+			writeTestTree(t, second, files)
+			tc.mutate(t, second)
+
+			firstZip := filepath.Join(base, "first.zip")
+			secondZip := filepath.Join(base, "second.zip")
+			if err := zipDir(first, "go", firstZip); err != nil {
+				t.Fatalf("zip first tree: %v", err)
+			}
+			if err := zipDir(second, "go", secondZip); err != nil {
+				t.Fatalf("zip second tree: %v", err)
+			}
+
+			firstBytes, err := os.ReadFile(firstZip)
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondBytes, err := os.ReadFile(secondZip)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(firstBytes, secondBytes) {
+				t.Fatal("the archives differ")
+			}
+		})
+	}
+}
+
+func TestZipDirWritesCanonicalEntries(t *testing.T) {
+	base := t.TempDir()
+	writeTestTree(t, base, map[string]testFile{
+		"go/bin/go":           {body: "binary", mode: 0o755},
+		"go/src/fmt/print.go": {body: "package fmt", mode: 0o644},
+	})
+	archive := filepath.Join(base, "go.zip")
+	if err := zipDir(base, "go", archive); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := zip.OpenReader(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+
+	// 1980-01-01 is the oldest time a zip can store.
+	epoch := time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC)
+	want := map[string]fs.FileMode{
+		"go/":                 fs.ModeDir | 0o755,
+		"go/bin/":             fs.ModeDir | 0o755,
+		"go/bin/go":           0o755,
+		"go/src/":             fs.ModeDir | 0o755,
+		"go/src/fmt/":         fs.ModeDir | 0o755,
+		"go/src/fmt/print.go": 0o644,
+	}
+	var names []string
+	for _, file := range reader.File {
+		names = append(names, file.Name)
+		if mode, ok := want[file.Name]; !ok || file.Mode() != mode {
+			t.Errorf("%s: mode %v, want %v", file.Name, file.Mode(), mode)
+		}
+		if !file.Modified.Equal(epoch) {
+			t.Errorf("%s: modified %s, want %s", file.Name, file.Modified, epoch)
+		}
+	}
+	if want := slices.Sorted(maps.Keys(want)); !slices.Equal(names, want) {
+		t.Errorf("entries = %q, want %q", names, want)
+	}
+}
+
+func TestZipDirRejectsSymbolicLinkToDirectory(t *testing.T) {
+	base := t.TempDir()
+	tree := filepath.Join(base, "go")
+	writeTestTree(t, tree, map[string]testFile{"src/fmt/print.go": {body: "package fmt", mode: 0o644}})
+	if err := os.Mkdir(filepath.Join(tree, "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../src", filepath.Join(tree, "lib", "fmt")); err != nil {
+		t.Fatal(err)
+	}
+
+	err := zipDir(base, "go", filepath.Join(base, "go.zip"))
+	want := "go/lib/fmt: symbolic link to a directory"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("zipDir() error = %v, want one naming %q", err, want)
+	}
+}
+
+func TestZipDirRejectsSpecialFile(t *testing.T) {
+	base := t.TempDir()
+	writeTestTree(t, base, map[string]testFile{"go/src/fmt/print.go": {body: "package fmt", mode: 0o644}})
+	listener, err := net.Listen("unix", filepath.Join(base, "go", "src", "socket"))
+	if err != nil {
+		t.Skipf("unix sockets are unavailable: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+	archive := filepath.Join(base, "go.zip")
+
+	err = zipDir(base, "go", archive)
+	want := "go/src/socket: not a regular file"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("zipDir() error = %v, want one naming %q", err, want)
+	}
+	assertPathDoesNotExist(t, archive)
+	assertPathDoesNotExist(t, archive+".tmp")
+}
+
+func TestZipDirKeepsTheOldArchiveWhenTheTreeIsRejected(t *testing.T) {
+	base := t.TempDir()
+	writeTestTree(t, base, map[string]testFile{"go/src/fmt/print.go": {body: "package fmt", mode: 0o644}})
+	if err := os.Symlink("nowhere", filepath.Join(base, "go", "src", "fmt", "alias.go")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	archive := filepath.Join(base, "go.zip")
+	const old = "the archive of the last pack"
+	if err := os.WriteFile(archive, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := zipDir(base, "go", archive)
+	want := "pack go/src/fmt/alias.go: "
+	if err == nil || !strings.Contains(err.Error(), want) || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("zipDir() error = %v, want one naming %q and wrapping fs.ErrNotExist", err, want)
+	}
+	got, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != old {
+		t.Fatalf("the rejected pack left the archive as %q, want %q", got, old)
+	}
+	assertPathDoesNotExist(t, archive+".tmp")
 }

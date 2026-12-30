@@ -1,10 +1,12 @@
 package assets
 
 const (
-	goVersion      = "1.27.3"
-	garbleVersion  = "1.27.3b"
-	zigVersion     = "0.15.2"
-	zigSourceParam = "source=sliver"
+	goVersion         = "1.27.3"
+	garbleVersion     = "1.27.3b"
+	zigVersion        = "0.15.2"
+	zigSourceParam    = "source=sliver"
+	zigOfficialMirror = "https://ziglang.org/download"
+	zigMirrorListURL  = "https://ziglang.org/download/community-mirrors.txt"
 
 	zigMinisignPublicKey = "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U"
 

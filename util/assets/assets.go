@@ -25,14 +25,16 @@ type runner struct {
 
 const (
 	downloadTimeout         = 15 * time.Minute
+	zigMirrorListTimeout    = 30 * time.Second
 	defaultDownloadAttempts = 3
 	defaultDownloadDelay    = 250 * time.Millisecond
 )
 
 type config struct {
-	verbose bool
-	quiet   bool
-	noColor bool
+	verbose    bool
+	quiet      bool
+	noColor    bool
+	offlineDir string
 }
 
 // Run executes the asset generation flow.
@@ -61,9 +63,13 @@ func Run(args []string) error {
 	}
 
 	log := newLogger(cfg.verbose, cfg.quiet, cfg.noColor)
+	client := &http.Client{Timeout: downloadTimeout}
+	if cfg.offlineDir != "" {
+		client.Transport = offlineTransport{dir: cfg.offlineDir}
+	}
 	r := &runner{
 		logger:             log,
-		httpClient:         &http.Client{Timeout: downloadTimeout},
+		httpClient:         client,
 		outputDir:          outputDir,
 		workDir:            workDir,
 		downloadAttempts:   defaultDownloadAttempts,
@@ -73,6 +79,9 @@ func Run(args []string) error {
 	log.Header("Sliver Assets")
 	log.Meta("Workdir", workDir)
 	log.Meta("Output", outputDir)
+	if cfg.offlineDir != "" {
+		log.Meta("Offline", cfg.offlineDir)
+	}
 
 	defer func() {
 		log.ClearSection()
@@ -101,18 +110,24 @@ func parseArgs(args []string) (config, bool, error) {
 	cfg := config{}
 	showHelp := false
 
-	for _, arg := range args {
-		switch arg {
+	for idx := 0; idx < len(args); idx++ {
+		switch args[idx] {
 		case "-v", "--verbose":
 			cfg.verbose = true
 		case "--no-colors":
 			cfg.noColor = true
 		case "--quiet":
 			cfg.quiet = true
+		case "--offline":
+			if idx+1 >= len(args) || args[idx+1] == "" || strings.HasPrefix(args[idx+1], "-") {
+				return config{}, false, errors.New("--offline needs a directory")
+			}
+			idx++
+			cfg.offlineDir = args[idx]
 		case "-h", "--help":
 			showHelp = true
 		default:
-			return config{}, false, fmt.Errorf("unknown argument: %s", arg)
+			return config{}, false, fmt.Errorf("unknown argument: %s", args[idx])
 		}
 	}
 
@@ -124,7 +139,9 @@ func parseArgs(args []string) (config, bool, error) {
 }
 
 func usage() string {
-	return "Usage: assets [--verbose] [--quiet] [--no-colors]"
+	return "Usage: assets [--verbose] [--quiet] [--no-colors] [--offline DIR]\n" +
+		"\n" +
+		"  --offline DIR   read every download from DIR, by file name, and touch no network"
 }
 
 func findRepoRoot() (string, error) {

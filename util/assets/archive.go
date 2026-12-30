@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -11,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func extractTarGz(archivePath, destDir string) error {
@@ -18,13 +20,13 @@ func extractTarGz(archivePath, destDir string) error {
 	if err != nil {
 		return fmt.Errorf("open tar.gz: %w", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	gz, err := gzip.NewReader(file)
 	if err != nil {
 		return fmt.Errorf("open gzip stream: %w", err)
 	}
-	defer gz.Close()
+	defer func() { _ = gz.Close() }()
 
 	root, err := openArchiveRoot(destDir, 0o755)
 	if err != nil {
@@ -119,71 +121,118 @@ func extractZip(archivePath, destDir string) error {
 	return nil
 }
 
+// zipEpoch is the modification time of every entry the packer writes, so that the
+// bytes of an archive do not depend on the time the packer ran. It is 1980-01-01,
+// the oldest time a zip can store: earlier dates wrap around in its DOS date field.
+var zipEpoch = time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+// zipEntryMode is the mode of an archive entry whatever the file's mode on disk: a
+// directory is 0755, a file is 0755 when it is executable and 0644 otherwise. The
+// build reads no other bit, and the umask that unpacked a download cannot reach the
+// archive through the modes it left behind.
+func zipEntryMode(info fs.FileInfo) fs.FileMode {
+	switch {
+	case info.IsDir():
+		return fs.ModeDir | 0o755
+	case info.Mode().Perm()&0o111 != 0:
+		return 0o755
+	default:
+		return 0o644
+	}
+}
+
+// zipDir writes the directory baseDir/relRoot to destZip. The archive is assembled
+// beside destZip and renamed over it at the end, so a failed or interrupted walk
+// leaves destZip absent or as it was, never half written.
 func zipDir(baseDir, relRoot, destZip string) error {
 	root := filepath.Join(baseDir, relRoot)
 
 	if err := ensureDir(filepath.Dir(destZip)); err != nil {
 		return err
 	}
-	zipFile, err := os.Create(destZip)
+	tmpZip := destZip + ".tmp"
+	_ = os.Remove(tmpZip) // a leftover of an interrupted pack
+	zipFile, err := os.OpenFile(tmpZip, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return fmt.Errorf("create zip: %w", err)
 	}
-	defer zipFile.Close()
-
 	zw := zip.NewWriter(zipFile)
-	defer zw.Close()
 
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-
-		rel, err := filepath.Rel(baseDir, path)
-		if err != nil {
-			return err
-		}
-
-		header, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return err
-		}
-
-		header.Name = filepath.ToSlash(rel)
-		if info.IsDir() {
-			if !strings.HasSuffix(header.Name, "/") {
-				header.Name += "/"
-			}
-			header.Method = zip.Store
-			_, err := zw.CreateHeader(header)
-			return err
-		}
-
-		header.Method = zip.Deflate
-		writer, err := zw.CreateHeader(header)
-		if err != nil {
-			return err
-		}
-
-		file, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(writer, file); err != nil {
-			file.Close()
-			return err
-		}
-		if err := file.Close(); err != nil {
-			return err
-		}
-
-		return nil
+		return addZipEntry(zw, baseDir, path, d)
 	})
+	closeErr := zw.Close()
+	fileErr := zipFile.Close()
+	if err := errors.Join(walkErr, closeErr, fileErr); err != nil {
+		_ = os.Remove(tmpZip)
+		return err
+	}
+	return os.Rename(tmpZip, destZip)
+}
+
+// addZipEntry writes path, a file or directory under baseDir, to zw as one entry.
+func addZipEntry(zw *zip.Writer, baseDir, path string, d fs.DirEntry) error {
+	rel, err := filepath.Rel(baseDir, path)
+	if err != nil {
+		return err
+	}
+
+	info, err := d.Info()
+	if err != nil {
+		return err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		// A symbolic link is packed as a copy of the file it points to, so the
+		// archive stands on its own.
+		info, err = os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("pack %s: %w", rel, err)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("pack %s: symbolic link to a directory", rel)
+		}
+	}
+
+	header, err := zip.FileInfoHeader(info)
+	if err != nil {
+		return err
+	}
+
+	header.Name = filepath.ToSlash(rel)
+	header.Modified = zipEpoch
+	header.SetMode(zipEntryMode(info))
+	if info.IsDir() {
+		if !strings.HasSuffix(header.Name, "/") {
+			header.Name += "/"
+		}
+		header.Method = zip.Store
+		_, err := zw.CreateHeader(header)
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		// Nothing else has bytes to pack, and a pipe would block os.Open below for
+		// good.
+		return fmt.Errorf("pack %s: not a regular file", rel)
+	}
+
+	header.Method = zip.Deflate
+	writer, err := zw.CreateHeader(header)
+	if err != nil {
+		return err
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(writer, file); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 func openArchiveRoot(destDir string, mode fs.FileMode) (*os.Root, error) {

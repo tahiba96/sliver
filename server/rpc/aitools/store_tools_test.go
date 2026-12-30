@@ -10,7 +10,7 @@ import (
 
 	"github.com/bishopfox/sliver/server/db"
 	"github.com/bishopfox/sliver/server/db/models"
-	"gorm.io/driver/sqlite"
+	gosqlite "github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -199,7 +199,7 @@ func setupStoreToolsTestEnv(t *testing.T) {
 	t.Setenv("SLIVER_ROOT_DIR", rootDir)
 
 	originalDB := db.Client
-	testDB, err := gorm.Open(sqlite.Open(filepath.Join(rootDir, "store-tools-test.db")), &gorm.Config{})
+	testDB, err := gorm.Open(gosqlite.Open(filepath.Join(rootDir, "store-tools-test.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}

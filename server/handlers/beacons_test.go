@@ -9,13 +9,13 @@ import (
 	"github.com/bishopfox/sliver/server/core"
 	"github.com/bishopfox/sliver/server/db"
 	"github.com/bishopfox/sliver/server/db/models"
+	gosqlite "github.com/glebarez/sqlite"
 	"google.golang.org/protobuf/proto"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
 func TestBeaconRegisterHandlerPropagatesCapabilities(t *testing.T) {
-	testDB, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "beacon-capabilities.db")), &gorm.Config{})
+	testDB, err := gorm.Open(gosqlite.Open(filepath.Join(t.TempDir(), "beacon-capabilities.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open test database: %v", err)
 	}

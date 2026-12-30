@@ -2,6 +2,7 @@ package assets
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	insecureRand "math/rand"
 
@@ -52,23 +52,47 @@ func (r *runner) loadZigMirrors() error {
 	if len(r.zigMirrors) > 0 {
 		return nil
 	}
-
-	client := *r.httpClient
-	client.Timeout = 30 * time.Second
-	resp, err := client.Get("https://ziglang.org/download/community-mirrors.txt")
-	if err == nil && resp != nil {
-		defer resp.Body.Close()
-		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-			mirrors, err := parseZigMirrors(resp.Body)
-			if err == nil && len(mirrors) > 0 {
-				r.zigMirrors = mirrors
-				return nil
-			}
-		}
+	if _, offline := r.httpClient.Transport.(offlineTransport); offline {
+		// An offline file is found by its name alone, so one mirror is enough, and
+		// there is no mirror list to fetch.
+		r.zigMirrors = []string{zigOfficialMirror}
+		return nil
 	}
 
-	r.zigMirrors = append([]string{}, defaultZigMirrors...)
+	mirrors, err := fetchZigMirrors(r.httpClient)
+	if err != nil {
+		r.logger.Warnf("the Zig mirror list could not be read (%v), using the %d built-in mirrors", err, len(defaultZigMirrors))
+		mirrors = defaultZigMirrors
+	}
+	r.zigMirrors = mirrors
 	return nil
+}
+
+// fetchZigMirrors reads the community mirror list. The list is a few kilobytes, so a
+// server that hangs must not hold the pack for the download timeout.
+func fetchZigMirrors(client *http.Client) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), zigMirrorListTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, zigMirrorListURL, http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("GET %s: %s", zigMirrorListURL, resp.Status)
+	}
+	mirrors, err := parseZigMirrors(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if len(mirrors) == 0 {
+		return nil, fmt.Errorf("%s lists no mirror", zigMirrorListURL)
+	}
+	return mirrors, nil
 }
 
 func parseZigMirrors(reader io.Reader) ([]string, error) {

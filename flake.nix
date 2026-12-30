@@ -3,7 +3,8 @@
 
   # ONE pin across the kit: xmapa/flake.nix pins nixpkgs and folds this input onto it
   # (inputs.sliver.inputs.nixpkgs.follows). Keep this URL identical to that pin so a
-  # standalone eval here agrees with the kit's eval.
+  # standalone eval here agrees with the kit's eval. devbox.json pins the rev that
+  # flake.lock resolves it to, so move that commit whenever the lock changes.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
@@ -26,8 +27,12 @@
       packages = forAllSystems (
         pkgs:
         let
-          # The packer FOD first (network, fixed-output), then the pure builds that embed it.
-          assets = pkgs.callPackage ./nix/assets.nix { go = pkgs.go_1_27; };
+          # The 24 files the packer takes, the pure pack of them, then the builds that embed it.
+          artifacts = pkgs.callPackage ./nix/artifacts.nix { };
+          assets = pkgs.callPackage ./nix/assets.nix {
+            go = pkgs.go_1_27;
+            inherit artifacts;
+          };
           bins = pkgs.callPackage ./nix/package.nix {
             buildGoModule = buildGo127Module pkgs;
             go = pkgs.go_1_27;
@@ -35,8 +40,7 @@
           };
         in
         {
-          # Internal: the packer FOD, exposed so its hash can be bootstrapped and
-          # its output inspected standalone.
+          # Internal: exposed so its output can be inspected standalone.
           inherit assets;
           inherit (bins) sliver-server sliver-client;
           default = pkgs.symlinkJoin {

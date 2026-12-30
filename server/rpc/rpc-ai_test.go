@@ -20,10 +20,10 @@ import (
 	"github.com/bishopfox/sliver/server/core"
 	"github.com/bishopfox/sliver/server/db"
 	"github.com/bishopfox/sliver/server/db/models"
+	gosqlite "github.com/glebarez/sqlite"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -893,7 +893,7 @@ func setupAIRPCTestEnv(t *testing.T) {
 	t.Setenv("SLIVER_ROOT_DIR", rootDir)
 
 	originalDB := db.Client
-	testDB, err := gorm.Open(sqlite.Open(filepath.Join(rootDir, "ai-rpc-test.db")), &gorm.Config{})
+	testDB, err := gorm.Open(gosqlite.Open(filepath.Join(rootDir, "ai-rpc-test.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}

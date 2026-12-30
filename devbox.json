@@ -1,9 +1,19 @@
 {
+  "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.22.0/.schema/devbox.schema.json",
+  "nixpkgs": {
+    "commit": "0bb8272318b4ca41bf0edc6224df3e3e3046b70d"
+  },
   "packages": [
-    "go_1_24@latest",
-    "podman@latest",
-    "wireguard-tools@latest",
-    "gopls@latest",
-    "protobuf_36@latest"
+    "go_1_27",
+    "gopls",
+    "golangci-lint",
+    "gcc",
+    "gnumake",
+    "protobuf_36",
+    "protoc-gen-go",
+    "protoc-gen-go-grpc",
+    "nodejs",
+    "podman",
+    "wireguard-tools"
   ]
 }

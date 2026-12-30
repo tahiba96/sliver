@@ -39,6 +39,10 @@ Usage: ./go-tests.sh [--skip-generate | --unit-only | --generate-only] [--run RE
   --generate-only  Run only the server/generate package tests.
   --run REGEX      Select generation tests by Go test name regex; requires --generate-only.
   --help          Show this help.
+
+  SLIVER_ASSETS_DIR, when set, is a packed asset tree to copy into
+  server/assets/fs when the archives are missing, for example the output
+  of `nix build .#assets`. Unset means packing them from the network.
 EOF
 }
 
@@ -219,6 +223,29 @@ collect_test_dirs() {
 	fi
 }
 
+# The server embeds server/assets/fs/*.zip and only the asset packer writes
+# them, so a fresh checkout has none.
+ensure_server_assets() {
+	# `make` touches this marker once the packer has exited 0, and `make clean-all`
+	# removes it with the assets, so it stands for a complete set. An archive on its
+	# own does not: the packer writes several, and stops at the first failure.
+	if [ -f .downloaded_assets ] &&
+		[ .downloaded_assets -nt util/assets/constants.go ] &&
+		[ .downloaded_assets -nt util/assets/garble.go ]; then
+		return 0
+	fi
+	if [ -n "${SLIVER_ASSETS_DIR:-}" ]; then
+		# A nix store path is read only, and the packer must be able to write over
+		# the copies later, so they get the owner's write bit back.
+		run_test_cmd "copy server assets from $SLIVER_ASSETS_DIR" \
+			cp -R "$SLIVER_ASSETS_DIR/." ./server/assets/fs/ || return 1
+		chmod -R u+w ./server/assets/fs/ || return 1
+	else
+		run_test_cmd "pack server assets" "$HOST_GO" run -mod=vendor ./util/cmd/assets || return 1
+	fi
+	touch .downloaded_assets
+}
+
 unpack_server_assets() {
 	if [ -x "./sliver-server" ]; then
 		if ./sliver-server unpack --force; then
@@ -251,6 +278,7 @@ run_generate_tests() {
 		env GOMAXPROCS="$generate_gomaxprocs" "${generate_test_cmd[@]}"
 }
 
+ensure_server_assets || exit 1
 run_test_cmd "unpack server assets" unpack_server_assets || exit 1
 
 if [ "$GENERATE_ONLY" -eq 1 ]; then
@@ -340,7 +368,7 @@ for pkg in "${SERVER_UTIL_TEST_PKGS[@]}"; do
 		run_test_cmd "$pkg" "$HOST_GO" test -timeout 10m -tags="server,$TAGS" "$pkg" || exit 1
 		;;
 	./server/rpc)
-		run_test_cmd "$pkg" "$HOST_GO" test -vet=off -timeout 30m -tags="server,$TAGS" "$pkg" || exit 1
+		run_test_cmd "$pkg" "$HOST_GO" test -timeout 30m -tags="server,$TAGS" "$pkg" || exit 1
 		;;
 	*)
 		run_test_cmd "$pkg" "$HOST_GO" test -tags="server,$TAGS" "$pkg" || exit 1
